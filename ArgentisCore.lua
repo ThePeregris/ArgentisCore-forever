@@ -12,7 +12,9 @@
 --   * GetNumAddOns/GetAddOnInfo/IsAddOnLoaded -> C_AddOns.*
 --   * HasAction + tooltip scanner -> C_ActionBar.HasAction / C_ActionBar.GetSpell.
 --   * table.getn / getglobal -> '#' / _G[...].
---   * StartAttack/AttackTarget sao protegidas: addon nao pode chama-las. Use /startattack (nativo).
+--   * StartAttack/AttackTarget: a documentacao oficial nao as marca como restritas, mas o
+--     /startattack da Blizzard e' um comando seguro; por precaucao o Core nao as chama.
+--     Use /startattack em macros.
 --   * Valores "secret" (auras em combate restrito) sao tratados com issecretvalue + pcall.
 
 Argentis = Argentis or {}
@@ -56,10 +58,11 @@ end)
 -- ==========================================
 -- [2] AUTO ATTACK
 -- ==========================================
--- StartAttack()/AttackTarget() sao funcoes PROTEGIDAS no Forever (o proprio
--- /startattack da Blizzard e' um comando seguro). Um addon que as chame dispara
--- ADDON_ACTION_FORBIDDEN. O /startattack nativo ja inicia o ataque sem alternar
--- (toggle), entao nao ha mais necessidade de um wrapper: use-o direto em macros.
+-- StartAttack()/AttackTarget(): a documentacao oficial do Forever NAO as marca como
+-- restritas, mas o /startattack da Blizzard e' registrado como comando seguro e eu
+-- nao consegui confirmar se um addon pode chama-las. Por precaucao o Core nao as
+-- chama. O /startattack nativo ja inicia o ataque sem alternar (toggle), entao nao
+-- ha necessidade de um wrapper: use-o direto em macros.
 -- A funcao abaixo e' mantida so por compatibilidade com modulos antigos.
 function Core.StartAttack()
     if Core.Debug then
