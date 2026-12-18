@@ -1,8 +1,12 @@
 # ArgentisCore – WoW Forever Edition
 
-**ArgentisCore** is the foundation library for the Argentis addon suite, developed for WoW Forever.
-
-It provides shared functionality and infrastructure used by Argentis modules and addons.
+**ArgentisCore** is the foundation library for the Argentis addon suite, developed for WoW Forever.<br>
+*It provides shared functionality and infrastructure used by Argentis modules and addons.*
+<a href="https://www.paypal.com/donate/?hosted_button_id=VLAFP6ZT8ATGU">
+  <img src="https://github.com/ThePeregris/MainAssets/blob/main/Donate_PayPal.png" alt="Tips Appreciated!" align="right" width="120" height="75">
+</a>
+<br><br><br>
+<hr>
 
 ## Features
 
