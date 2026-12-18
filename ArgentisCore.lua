@@ -3,19 +3,12 @@
 -- Version: 1.13-forever (port do 1.12 para o cliente do WoW Forever)
 -- Target:  WoW Forever (UI da familia Mainline, Lua 5.1, Interface 16001)
 --
--- Mudancas em relacao ao 1.12 (Vanilla / Lua 5.0):
---   * Scripts recebem (self, event, ...) - nao existem mais 'this', 'event', 'arg1' globais.
---   * SetBackdrop exige o template "BackdropTemplate".
---   * UnitMana/UnitManaMax -> UnitPower/UnitPowerMax.
---   * UnitBuff/UnitDebuff (textura) -> C_UnitAuras.GetAuraDataByIndex (busca por NOME).
---   * GetSpellName/GetSpellCooldown/IsUsableSpell -> C_Spell.*  (cooldown agora e' uma tabela).
---   * GetNumAddOns/GetAddOnInfo/IsAddOnLoaded -> C_AddOns.*
---   * HasAction + tooltip scanner -> C_ActionBar.HasAction / C_ActionBar.GetSpell.
---   * table.getn / getglobal -> '#' / _G[...].
---   * StartAttack/AttackTarget: a documentacao oficial nao as marca como restritas, mas o
---     /startattack da Blizzard e' um comando seguro; por precaucao o Core nao as chama.
---     Use /startattack em macros.
---   * Valores "secret" (auras em combate restrito) sao tratados com issecretvalue + pcall.
+-- Correcoes aplicadas nesta revisao:
+--   * Core.ApplyDefaults movida para antes de eventFrame (evita erro nil no PLAYER_ENTERING_WORLD).
+--   * Protecao em C_AddOns.GetAddOnInfo (trata retorno tabela ou tupla e valida tipo string).
+--   * Protecao em Core.GetActionName para verificar existencia de C_ActionBar e C_Spell.
+--   * Correcao em Core.GetDebuffStacks (retorna 0 quando stacks e nil/0/secret em vez de 1).
+--   * Checagem de seguranca em Core.Ready para campos de cooldown (isActive ou startTime/duration).
 
 Argentis = Argentis or {}
 Argentis.Core = Argentis.Core or {}
@@ -26,10 +19,42 @@ local UI = Argentis.UI
 
 Core.IsAttacking = false
 Core.Debug = false
+Core.PanelCommands = Core.PanelCommands or {}
+Core.ModuleCommands = Core.ModuleCommands or {}
 
 local function IsSecret(value)
     return issecretvalue ~= nil and issecretvalue(value)
 end
+
+-- ==========================================
+-- [0] HELPERS DE INICIALIZAÇÃO / DEFAULTS
+-- ==========================================
+-- Preenche recursivamente campos ausentes de 'target' com 'defaults',
+-- sem sobrescrever o que já existe. Definida no topo para estar pronta
+-- antes do disparo de PLAYER_ENTERING_WORLD.
+function Core.ApplyDefaults(target, defaults)
+    if type(target) ~= "table" or type(defaults) ~= "table" then return end
+    for k, v in pairs(defaults) do
+        if type(v) == "table" then
+            if type(target[k]) ~= "table" then target[k] = {} end
+            Core.ApplyDefaults(target[k], v)
+        else
+            if target[k] == nil then target[k] = v end
+        end
+    end
+end
+
+function Core.RegisterPanelCommand(keyword, toggleFunc)
+    if not keyword or type(toggleFunc) ~= "function" then return end
+    Core.PanelCommands[string.lower(keyword)] = toggleFunc
+end
+
+function Core.RegisterModuleCommand(addonName, commandText)
+    if not addonName then return end
+    Core.ModuleCommands[addonName] = commandText
+end
+
+Core.RegisterModuleCommand("ArgentisCore", "/agcore")
 
 -- ==========================================
 -- [1] EVENT HANDLER & INIT
@@ -58,12 +83,6 @@ end)
 -- ==========================================
 -- [2] AUTO ATTACK
 -- ==========================================
--- StartAttack()/AttackTarget(): a documentacao oficial do Forever NAO as marca como
--- restritas, mas o /startattack da Blizzard e' registrado como comando seguro e eu
--- nao consegui confirmar se um addon pode chama-las. Por precaucao o Core nao as
--- chama. O /startattack nativo ja inicia o ataque sem alternar (toggle), entao nao
--- ha necessidade de um wrapper: use-o direto em macros.
--- A funcao abaixo e' mantida so por compatibilidade com modulos antigos.
 function Core.StartAttack()
     if Core.Debug then
         DEFAULT_CHAT_FRAME:AddMessage("|cff32CD32[Argentis]|r StartAttack: use /startattack em uma macro.")
@@ -98,8 +117,6 @@ end
 
 -- Varre as auras de uma unidade e devolve a primeira cujo nome contem 'auraName'.
 -- filter: "HELPFUL" (buffs) ou "HARMFUL" (debuffs).
--- Em contextos restritos de combate, os dados podem vir como "secret"; nesse caso
--- a funcao devolve nil (desconhecido) em vez de gerar erro.
 local function FindAura(unit, filter, matcher)
     if not (C_UnitAuras and C_UnitAuras.GetAuraDataByIndex) then return nil end
     for i = 1, 255 do
@@ -119,8 +136,7 @@ local function NameMatcher(auraName)
     end
 end
 
--- auraName = NOME da aura (ex: "Hunter's Mark"). Texturas nao funcionam mais:
--- aura.icon agora e' um numero (fileID), nao um caminho de arquivo.
+-- auraName = NOME da aura (ex: "Hunter's Mark").
 function Core.HasBuff(unit, auraName)
     return FindAura(unit, "HELPFUL", NameMatcher(auraName)) ~= nil
 end
@@ -129,12 +145,14 @@ function Core.HasDebuff(unit, auraName)
     return FindAura(unit, "HARMFUL", NameMatcher(auraName)) ~= nil
 end
 
--- Contagem de stacks (aura.applications). 0 se a aura nao existe.
+-- Contagem de stacks (aura.applications). 0 se a aura nao existe ou se stacks for nil/0/secret.
 function Core.GetDebuffStacks(unit, auraName)
     local aura = FindAura(unit, "HARMFUL", NameMatcher(auraName))
     if not aura then return 0 end
     local stacks = aura.applications
-    if not stacks or IsSecret(stacks) or stacks == 0 then return 1 end
+    if not stacks or IsSecret(stacks) or type(stacks) ~= "number" or stacks <= 0 then
+        return 0
+    end
     return stacks
 end
 
@@ -150,12 +168,16 @@ end
 
 -- Devolve o spellID de um feitico CONHECIDO pelo nome (ou nil).
 function Core.FindSpellId(spellName)
-    if not (C_Spell and C_Spell.GetSpellInfo) then return nil end
-    local info = C_Spell.GetSpellInfo(spellName)
-    local id = info and info.spellID
+    if not spellName or not (C_Spell and C_Spell.GetSpellInfo) then return nil end
+    local ok, info = pcall(C_Spell.GetSpellInfo, spellName)
+    if not ok or type(info) ~= "table" then return nil end
+    local id = info.spellID
     if not id then return nil end
-    if C_SpellBook and C_SpellBook.IsSpellKnown and not C_SpellBook.IsSpellKnown(id) then
-        return nil
+    if C_SpellBook and C_SpellBook.IsSpellKnown then
+        local knownOk, isKnown = pcall(C_SpellBook.IsSpellKnown, id)
+        if knownOk and not isKnown then
+            return nil
+        end
     end
     return id
 end
@@ -165,17 +187,28 @@ function Core.Ready(spellName)
     local id = Core.FindSpellId(spellName)
     if not id then return false end
 
-    local cd = C_Spell.GetSpellCooldown(id)
-    if cd and cd.isActive then return false end -- isActive nunca e' "secret"
+    if C_Spell and C_Spell.GetSpellCooldown then
+        local ok, cd = pcall(C_Spell.GetSpellCooldown, id)
+        if ok and type(cd) == "table" then
+            if cd.isActive then return false end
+            if cd.duration and cd.duration > 0 and cd.startTime and cd.startTime > 0 then
+                return false
+            end
+        end
+    end
 
-    local usable, insufficientPower = C_Spell.IsSpellUsable(id)
-    if usable and not insufficientPower then return true end
+    if C_Spell and C_Spell.IsSpellUsable then
+        local ok, usable, insufficientPower = pcall(C_Spell.IsSpellUsable, id)
+        if ok and usable and not insufficientPower then return true end
+    end
     return false
 end
 
--- Nome do feitico num slot de barra de acao. Nao usa mais tooltip scanner
--- (tooltips podem devolver valores "secret"). Slots de macro/item retornam nil.
+-- Nome do feitico num slot de barra de acao.
 function Core.GetActionName(slot)
+    if not slot then return nil end
+    if not (C_ActionBar and C_ActionBar.HasAction and C_ActionBar.GetSpell) then return nil end
+    if not (C_Spell and C_Spell.GetSpellName) then return nil end
     if not C_ActionBar.HasAction(slot) then return nil end
     local spellID = C_ActionBar.GetSpell(slot)
     if not spellID then return nil end
@@ -185,7 +218,6 @@ end
 -- ==========================================
 -- [4] UI FRAMEWORK — PAINEL TABULADO REUTILIZÁVEL
 -- ==========================================
--- tabDefs = { { title = "Geral", build = function(content, db) ... end }, ... }
 function UI.CreatePanel(panelTitle, db, tabDefs)
     local panel = CreateFrame("Frame", nil, UIParent, "BackdropTemplate")
     panel:SetSize(420, 360)
@@ -250,6 +282,7 @@ function UI.CreatePanel(panelTitle, db, tabDefs)
 end
 
 function UI.SelectTab(panel, index)
+    if not panel or not panel.contents then return end
     for i = 1, #panel.contents do
         if i == index then
             panel.contents[i]:Show()
@@ -260,6 +293,7 @@ function UI.SelectTab(panel, index)
 end
 
 function UI.TogglePanel(panel)
+    if not panel then return end
     if panel:IsShown() then
         panel:Hide()
     else
@@ -267,11 +301,13 @@ function UI.TogglePanel(panel)
     end
 end
 
--- Checkbox reutilizável. 'name' precisa ser único global (o template cria $parentText).
 function UI.CreateToggle(parent, name, label, x, y, getValue, setValue)
     local check = CreateFrame("CheckButton", name, parent, "UICheckButtonTemplate")
     check:SetPoint("TOPLEFT", parent, "TOPLEFT", x, y)
-    _G[name .. "Text"]:SetText(label)
+    local labelFS = name and _G[name .. "Text"] or check.Text
+    if labelFS then
+        labelFS:SetText(label)
+    end
     check:SetChecked(getValue() and true or false)
     check:SetScript("OnClick", function(self)
         setValue(self:GetChecked() and true or false)
@@ -279,9 +315,6 @@ function UI.CreateToggle(parent, name, label, x, y, getValue, setValue)
     return check
 end
 
--- Slider numérico reutilizável. 'name' precisa ser único global.
--- (OptionsSliderTemplate esta em DeprecatedTemplates.xml na UI da Blizzard; se um dia
--- for removido, trocar por MinimalSliderTemplate.)
 function UI.CreateSlider(parent, name, label, x, y, min, max, step, getValue, setValue, defaultValue)
     local slider = CreateFrame("Slider", name, parent, "OptionsSliderTemplate")
     slider:SetPoint("TOPLEFT", parent, "TOPLEFT", x, y)
@@ -291,16 +324,20 @@ function UI.CreateSlider(parent, name, label, x, y, min, max, step, getValue, se
     if slider.SetObeyStepOnDrag then slider:SetObeyStepOnDrag(true) end
     slider:SetOrientation("HORIZONTAL")
 
-    _G[name .. "Low"]:SetText(tostring(min))
-    _G[name .. "High"]:SetText(tostring(max))
+    if name and _G[name .. "Low"] then _G[name .. "Low"]:SetText(tostring(min)) end
+    if name and _G[name .. "High"] then _G[name .. "High"]:SetText(tostring(max)) end
 
     local initial = getValue()
-    _G[name .. "Text"]:SetText(label .. ": " .. tostring(initial))
+    if name and _G[name .. "Text"] then
+        _G[name .. "Text"]:SetText(label .. ": " .. tostring(initial))
+    end
     slider:SetValue(initial)
 
     slider:SetScript("OnValueChanged", function(self, val)
         setValue(val)
-        _G[name .. "Text"]:SetText(label .. ": " .. tostring(val))
+        if name and _G[name .. "Text"] then
+            _G[name .. "Text"]:SetText(label .. ": " .. tostring(val))
+        end
     end)
 
     if defaultValue then
@@ -318,7 +355,6 @@ function UI.CreateSlider(parent, name, label, x, y, min, max, step, getValue, se
     return slider
 end
 
--- Alerta persistente: fica visível enquanto o chamador mantiver :Show().
 function UI.CreatePersistentAlert(text, x, y)
     local frame = CreateFrame("Frame", nil, UIParent)
     frame:SetSize(340, 24)
@@ -332,7 +368,6 @@ function UI.CreatePersistentAlert(text, x, y)
     return frame
 end
 
--- Botão que cicla entre um conjunto fixo de opções (strings).
 function UI.CreateCycleButton(parent, name, label, x, y, options, getValue, setValue)
     local btn = CreateFrame("Button", name, parent, "UIPanelButtonTemplate")
     btn:SetSize(220, 22)
@@ -363,17 +398,29 @@ end
 -- ==========================================
 local corePanel = nil
 
+local function GetAddOnNameAndTitle(index)
+    local ok, a, b = pcall(C_AddOns.GetAddOnInfo, index)
+    if not ok then return nil, nil end
+    if type(a) == "table" then
+        return a.name, a.title
+    end
+    if type(a) == "string" then
+        return a, b
+    end
+    return nil, nil
+end
+
 local function BuildGeneralTab(content, db)
     local debugCheck = CreateFrame("CheckButton", "ArgentisCore_DebugCheck", content, "UICheckButtonTemplate")
     debugCheck:SetPoint("TOPLEFT", content, "TOPLEFT", 4, -4)
-    _G["ArgentisCore_DebugCheckText"]:SetText("Debug Mode")
+    local debugLabel = _G["ArgentisCore_DebugCheckText"] or debugCheck.Text
+    if debugLabel then debugLabel:SetText("Debug Mode") end
     debugCheck:SetChecked(db.Debug and true or false)
     debugCheck:SetScript("OnClick", function(self)
         db.Debug = self:GetChecked() and true or false
         Core.Debug = db.Debug
     end)
 
-    -- Módulos Argentis instalados / ativos (API C_AddOns).
     local header = content:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     header:SetPoint("TOPLEFT", content, "TOPLEFT", 4, -34)
     header:SetText("Módulos Argentis:")
@@ -384,12 +431,12 @@ local function BuildGeneralTab(content, db)
         local found = false
 
         for i = 1, total do
-            local name, title = C_AddOns.GetAddOnInfo(i)
-            if name and string.find(name, "^Argentis") then
+            local name, title = GetAddOnNameAndTitle(i)
+            if type(name) == "string" and string.find(name, "^Argentis") then
                 found = true
-                local loaded = C_AddOns.IsAddOnLoaded(i)
+                local loadedOk, loaded = pcall(C_AddOns.IsAddOnLoaded, i)
                 local statusText = "|cffff0000Inativo|r"
-                if loaded then statusText = "|cff00ff00Ativo|r" end
+                if loadedOk and loaded then statusText = "|cff00ff00Ativo|r" end
 
                 local line = content:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
                 line:SetPoint("TOPLEFT", content, "TOPLEFT", 8, yOffset)
@@ -434,32 +481,6 @@ end
 -- ==========================================
 -- [6] DISPATCHER CENTRAL "/ag <modulo>"
 -- ==========================================
-Core.PanelCommands = Core.PanelCommands or {}
-Core.ModuleCommands = Core.ModuleCommands or {}
-
-function Core.RegisterPanelCommand(keyword, toggleFunc)
-    Core.PanelCommands[string.lower(keyword)] = toggleFunc
-end
-
-function Core.RegisterModuleCommand(addonName, commandText)
-    Core.ModuleCommands[addonName] = commandText
-end
-
-Core.RegisterModuleCommand("ArgentisCore", "/agcore")
-
--- Preenche recursivamente campos ausentes de 'target' com 'defaults',
--- sem sobrescrever o que já existe.
-function Core.ApplyDefaults(target, defaults)
-    for k, v in pairs(defaults) do
-        if type(v) == "table" then
-            if type(target[k]) ~= "table" then target[k] = {} end
-            Core.ApplyDefaults(target[k], v)
-        else
-            if target[k] == nil then target[k] = v end
-        end
-    end
-end
-
 SLASH_AG1 = "/ag"
 SlashCmdList["AG"] = function(msg)
     msg = string.lower(msg or "")
