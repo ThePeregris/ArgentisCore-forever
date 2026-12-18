@@ -1,0 +1,9 @@
+## Interface: 16001
+## Title: Argentis |cff32CD32Core|r
+## Notes: Global Combat Foundation + UI Framework (port WoW Forever)
+## Author: ThePeregris (port para WoW Forever)
+## Version: 1.13-forever
+## SavedVariables: ArgentisCoreDB
+## DefaultState: enabled
+
+ArgentisCore.lua
